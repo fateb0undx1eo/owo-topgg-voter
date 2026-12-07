@@ -1,0 +1,323 @@
+name: Top.gg Auto Vote
+
+on:
+  schedule:
+    # 07:00 WIB = 00:00 UTC
+    - cron: '0 0 * * *'
+    # 19:00 WIB = 12:00 UTC
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Trigger source
+        required: false
+        default: manual
+        type: string
+      origin_run_id:
+        description: Original run id that requested an automatic browser-startup retry
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: topgg-vote-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  vote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      vote_status: ${{ steps.run_vote.outputs.status }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          test -n "$CHROME_BIN" || { echo "No supported Chrome/Chromium executable found"; exit 1; }
+          echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
+
+      - name: Set up Cloudflare WARP egress
+        if: ${{ vars.TOPGG_USE_WARP == 'true' }}
+        run: |
+          set -euo pipefail
+          # WARP gives the runner a Cloudflare-owned egress address, which
+          # top.gg's edge does not challenge the way it challenges datacenter
+          # ranges. The official client is used because raw WireGuard UDP is
+          # filtered on hosted runners.
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+            | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          sudo warp-cli --accept-tos registration new
+          sudo warp-cli --accept-tos mode proxy
+          sudo warp-cli --accept-tos connect
+          for i in $(seq 1 30); do
+            if sudo warp-cli --accept-tos status 2>/dev/null | grep -q "Connected"; then break; fi
+            sleep 2
+          done
+          sudo warp-cli --accept-tos status
+          # A separate variable name is required: the vote step declares
+          # TOPGG_PROXY from secrets, and a step-level env entry overrides
+          # GITHUB_ENV, so the auto-detected value would be discarded.
+          echo "TOPGG_PROXY_AUTO=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
+          echo "WARP exit IP: $(curl -s -m 25 -x socks5h://127.0.0.1:40000 'http://ip-api.com/json/?fields=query,countryCode,as,hosting')"
+          curl -s -m 30 -x socks5h://127.0.0.1:40000 -o /tmp/warp_probe.html \
+            -w 'top.gg via WARP: HTTP %{http_code}\n' \
+            "https://top.gg/bot/408785106942164992/vote" || true
+          grep -ioE "just a moment|performing security verification" /tmp/warp_probe.html 2>/dev/null \
+            | sort -u || echo "no challenge markers in the WARP response"
+
+      - name: Run vote
+        id: run_vote
+        env:
+          TOKENS:                    ${{ secrets.TOKENS }}
+          BOT_IDS:                   ${{ secrets.BOT_IDS }}
+          TG_BOT_TOKEN:              ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID:                ${{ secrets.TG_CHAT_ID }}
+          DISCORD_WEBHOOK_URL:       ${{ secrets.DISCORD_WEBHOOK_URL }}
+          KEEP_SCREENSHOTS:          '1'
+          SEND_ERROR_SCREENSHOTS:    ${{ secrets.SEND_ERROR_SCREENSHOTS }}
+          TOPGG_COOKIES_JSON:        ${{ secrets.TOPGG_COOKIES_JSON }}
+          TOPGG_PROXY:               ${{ secrets.TOPGG_PROXY }}
+        run: |
+          secret_dir="$(mktemp -d)"
+          chmod 700 "$secret_dir"
+          trap 'rm -rf "$secret_dir"' EXIT
+          write_secret() {
+            local name="$1"
+            local value="$2"
+            local path="$secret_dir/$name"
+            printf '%s' "$value" > "$path"
+            chmod 600 "$path"
+            printf -v "${name}_FILE" '%s' "$path"
+            export "${name}_FILE"
+          }
+          write_secret TOKENS "$TOKENS"
+          write_secret TOPGG_COOKIES_JSON "$TOPGG_COOKIES_JSON"
+          write_secret TG_BOT_TOKEN "$TG_BOT_TOKEN"
+          write_secret TG_CHAT_ID "$TG_CHAT_ID"
+          write_secret DISCORD_WEBHOOK_URL "$DISCORD_WEBHOOK_URL"
+          write_secret TOPGG_PROXY "$TOPGG_PROXY"
+          unset TOKENS TOPGG_COOKIES_JSON TG_BOT_TOKEN TG_CHAT_ID DISCORD_WEBHOOK_URL TOPGG_PROXY
+          export NEXT_VOTE_STATE_FILE="$RUNNER_TEMP/next-vote.json"
+          export BROWSER_RETRY_STATE_FILE="$RUNNER_TEMP/browser-startup-retry.json"
+          set +e
+          xvfb-run -a -s "-screen 0 1280x720x24" python vote.py
+          status=$?
+          # Never publish a bare numeric status as a job output: GitHub secret
+          # scanning redacts outputs that look like a secret value, which
+          # silently drops the output and breaks downstream gates. Emit a
+          # non-numeric token instead.
+          if [ "$status" -eq 0 ]; then
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=fail" >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vote-screenshots
+          path: screenshots/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Validate cooldown schedule
+        id: cooldown
+        if: always()
+        env:
+          STATE_FILE: ${{ runner.temp }}/next-vote.json
+        run: |
+          if [ ! -f "$STATE_FILE" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python -c 'import json, os; value=json.load(open(os.environ["STATE_FILE"], encoding="utf-8"))["next_vote_at"]; assert type(value) is int'
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload cooldown schedule
+        if: steps.cooldown.outputs.available == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: next-vote
+          path: ${{ runner.temp }}/next-vote.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Validate browser startup retry
+        id: browser-retry
+        if: always()
+        env:
+          STATE_FILE: ${{ runner.temp }}/browser-startup-retry.json
+        run: |
+          if [ ! -f "$STATE_FILE" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python -c 'import json, os; data=json.load(open(os.environ["STATE_FILE"], encoding="utf-8")); assert data == {"reason":"browser_startup_failed"}'
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload browser startup retry
+        if: steps.browser-retry.outputs.available == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-startup-retry
+          path: ${{ runner.temp }}/browser-startup-retry.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Apply vote result
+        if: always()
+        env:
+          STATUS: ${{ steps.run_vote.outputs.status }}
+        run: |
+          if [ "${STATUS:-fail}" = "ok" ]; then
+            exit 0
+          fi
+          exit 1
+
+    continue-on-error: true
+
+  verify-vote:
+    needs: vote
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Apply vote result
+        env:
+          VOTE_STATUS: ${{ needs.vote.outputs.vote_status }}
+        run: |
+          if [ "${VOTE_STATUS:-fail}" = "ok" ]; then
+            exit 0
+          fi
+          exit 1
+
+  browser-startup-retry:
+    needs: vote
+    if: always() && github.ref == 'refs/heads/master' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch one fresh-run retry when browser startup failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SOURCE: ${{ github.event.inputs.source }}
+        run: |
+          set -euo pipefail
+          if [ "$SOURCE" = "browser-startup-retry" ]; then
+            echo "Browser startup retry already consumed; no second dispatch."
+            exit 0
+          fi
+
+          artifact="$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select(.name == "browser-startup-retry" and .expired == false)] | first // empty')"
+          artifact_id="$(jq -r '.id // empty' <<<"$artifact")"
+          if [ -z "$artifact_id" ]; then
+            echo "No browser startup retry marker; no dispatch."
+            exit 0
+          fi
+
+          state_dir="$(mktemp -d)"
+          trap 'rm -rf "$state_dir"' EXIT
+          gh api "repos/$REPOSITORY/actions/artifacts/$artifact_id/zip" > "$state_dir/state.zip"
+          unzip -qq "$state_dir/state.zip" -d "$state_dir/unpacked"
+          state_file="$state_dir/unpacked/browser-startup-retry.json"
+          STATE_FILE="$state_file" python -c 'import json, os; data=json.load(open(os.environ["STATE_FILE"], encoding="utf-8")); assert data == {"reason":"browser_startup_failed"}'
+
+          gh api --method POST "repos/$REPOSITORY/actions/workflows/vote.yml/dispatches" \
+            -f "ref=$GITHUB_REF_NAME" \
+            -f 'inputs[source]=browser-startup-retry' \
+            -f "inputs[origin_run_id]=$RUN_ID"
+          echo "Dispatched one fresh-run retry for browser startup failure from run $RUN_ID"
+
+  cleanup:
+    needs: vote
+    if: always() && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Configure cooldown scheduler
+        id: scheduler
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          endpoint="repos/$REPOSITORY/actions/workflows/cooldown-retry.yml"
+          artifact="$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select(.name == "next-vote" and .expired == false)] | first // empty')"
+          artifact_id="$(jq -r '.id // empty' <<<"$artifact")"
+          if [ -n "$artifact_id" ]; then
+            state_dir="$(mktemp -d)"
+            trap 'rm -rf "$state_dir"' EXIT
+            gh api "repos/$REPOSITORY/actions/artifacts/$artifact_id/zip" > "$state_dir/state.zip"
+            unzip -qq "$state_dir/state.zip" -d "$state_dir/unpacked"
+            next_vote_at="$(jq -er 'if (keys == ["next_vote_at"]) and (.next_vote_at | type == "number") and (.next_vote_at | floor == .) then .next_vote_at else error("invalid cooldown state") end' "$state_dir/unpacked/next-vote.json")"
+            gh api --method PUT "$endpoint/enable"
+            echo "⏰ Cooldown scheduler enabled for epoch $next_vote_at"
+          else
+            state="$(gh api "$endpoint" --jq '.state')"
+            if [ "$state" = "active" ]; then
+              gh api --method PUT "$endpoint/disable"
+              echo "⏰ No valid cooldown state — scheduler disabled"
+            else
+              echo "⏰ No valid cooldown state — scheduler already disabled"
+            fi
+          fi
+
+      - name: Clear old repository workflow runs
+        id: old-runs
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="$(gh api --paginate "repos/${{ github.repository }}/actions/runs?per_page=100" --jq '.workflow_runs[] | select(.status == "completed") | .id')"
+          count=0
+          for run_id in $runs; do
+            count=$((count + 1))
+            if [ $count -gt 10 ]; then
+              echo "Deleting old completed run: $run_id"
+              gh run delete --repo="${{ github.repository }}" "$run_id"
+            fi
+          done
+          echo "✅ Cleanup done — latest 10 completed repository runs kept."
+
+      - name: Apply cleanup result
+        if: steps.scheduler.outcome != 'success' || steps.old-runs.outcome != 'success'
+        run: exit 1
+
+  # Prevent GitHub from disabling scheduled workflows due to 60-day inactivity
+  # Runs only on scheduled triggers (not manual dispatch)
+  # Source: https://github.com/liskin/gh-workflow-keepalive
+  workflow-keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - uses: liskin/gh-workflow-keepalive@f72ff1a1336129f29bf0166c0fd0ca6cf1bcb38c # v1
