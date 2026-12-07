@@ -53,6 +53,10 @@ BROWSER_STARTUP_DETAIL_PREFIX = "Browser startup failed:"
 COOLDOWN_SAFETY_BUFFER_SEC = 5 * 60
 MIN_COOLDOWN_SEC = 60
 MAX_COOLDOWN_SEC = 24 * 60 * 60
+# OwO vote-reward DM: "**✅ |** You have received **{amount}** cowoncy for voting!"
+# {amount} is any integer (optional thousand separators); extra reward
+# lines (lootbox / weapon crate) in the same DM are ignored by design.
+OWO_VOTE_REWARD_PATTERN = re.compile(r"You have received \*\*[\d,]+\*\* cowoncy for voting!")
 COOLDOWN_UNITS_SEC = {
     "second": 1,
     "minute": 60,
@@ -1221,6 +1225,63 @@ async def mark_vote_button(tab: Any) -> dict:
     })()""") or {})
 
 
+async def check_owo_vote_reward_dm(tab: Any, attempts: int = 3, delay_sec: int = 5) -> bool:
+    """Ground-truth vote check: OwO DMs the reward cowoncy after a
+    registered top.gg vote. Polls the OwO DM (via the browser's existing
+    Discord session) for the cowoncy line; extra reward lines such as a
+    lootbox or weapon crate in the same DM are ignored."""
+    try:
+        attempts = max(1, int(os.environ.get("VOTE_DM_CHECK_ATTEMPTS", attempts)))
+        delay_sec = max(0, int(os.environ.get("VOTE_DM_CHECK_DELAY_SEC", delay_sec)))
+    except ValueError:
+        pass
+    try:
+        await tab.get("https://discord.com/channels/@me")
+        await asyncio.sleep(3)
+    except Exception as exc:
+        dbg(f"OwO DM check navigation failed: {type(exc).__name__}")
+        return False
+    print("  → Checking OwO DMs for vote reward...")
+    for attempt in range(1, attempts + 1):
+        messages = None
+        try:
+            messages = await evaluate(tab, """(async () => {
+                let token = '';
+                try { token = JSON.parse(localStorage.getItem('token') || '""'); } catch (_) {}
+                if (!token) {
+                    try { token = JSON.parse(localStorage.getItem('tokens') || '{}').default || ''; } catch (_) {}
+                }
+                if (!token) return null;
+                const headers = {Authorization: token};
+                const dmRes = await fetch('https://discord.com/api/v10/users/@me/channels', {
+                    method: 'POST',
+                    headers: {...headers, 'Content-Type': 'application/json'},
+                    body: JSON.stringify({recipient_id: '408785106942164992'}),
+                });
+                if (!dmRes.ok) return null;
+                const dm = await dmRes.json();
+                const msgRes = await fetch(
+                    `https://discord.com/api/v10/channels/${dm.id}/messages?limit=10`,
+                    {headers},
+                );
+                if (!msgRes.ok) return null;
+                const msgs = await msgRes.json();
+                return msgs.map(m => m.content || '');
+            })()""")
+        except Exception as exc:
+            dbg(f"OwO DM check failed (attempt {attempt}): {type(exc).__name__}")
+        if isinstance(messages, list):
+            for content in messages:
+                if isinstance(content, str):
+                    match = OWO_VOTE_REWARD_PATTERN.search(content)
+                    if match:
+                        print(f"  ✅ OwO vote reward DM confirmed: {match.group(0)}")
+                        return True
+        if attempt < attempts:
+            await asyncio.sleep(delay_sec)
+    return False
+
+
 async def vote_for_bot(tab: Any, bot_id: str, account_id: str = "unknown") -> dict:
     print(f"  → Voting for bot {bot_id}...")
     await tab.get(f"https://top.gg/bot/{bot_id}/vote")
@@ -1370,6 +1431,15 @@ async def vote_for_bot(tab: Any, bot_id: str, account_id: str = "unknown") -> di
         )):
             print(f"  ✅ Successfully voted for {bot_id}")
             return {"bot_id": bot_id, "status": "success", "detail": "Vote successful", "retry_at": cooldown_retry_at(text) or int(datetime.now(timezone.utc).timestamp()) + 43200 + COOLDOWN_SAFETY_BUFFER_SEC}
+
+    # Ground-truth fallback: OwO's reward DM outranks page text.
+    if await check_owo_vote_reward_dm(tab):
+        return {
+            "bot_id": bot_id,
+            "status": "success",
+            "detail": "Vote successful (OwO reward DM confirmed)",
+            "retry_at": int(datetime.now(timezone.utc).timestamp()) + 43200 + COOLDOWN_SAFETY_BUFFER_SEC,
+        }
 
     path = await error_screenshot(tab, f"screenshots/vote_{bot_id}_uncertain.png")
     if path:

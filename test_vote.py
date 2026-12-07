@@ -374,7 +374,7 @@ class MainExitTests(unittest.IsolatedAsyncioTestCase):
         self, _tokens, _bots, _cookies, process_account, send_notification, _print,
         consume_secret,
     ):
-        consume_secret.side_effect = ["token", "", "", "", ""]
+        consume_secret.side_effect = ["token", "", "", "", "", ""]
         process_account.return_value = [
             {"account_id": "id", "bot_id": "111", "status": "captcha_required", "detail": "captcha"}
         ]
@@ -911,7 +911,7 @@ class FullOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with (
-            patch("vote.consume_secret", side_effect=["token", "cookies", "", "", ""]),
+            patch("vote.consume_secret", side_effect=["token", "cookies", "", "", "", ""]),
             patch("vote.load_tokens", return_value=["token"]),
             patch("vote.load_bot_ids", return_value=["111"]),
             patch("vote.load_topgg_cookies", return_value=account_cookies),
@@ -954,7 +954,7 @@ class FullOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             return 1
 
         with (
-            patch("vote.consume_secret", side_effect=["token", "", "telegram", "chat", ""]),
+            patch("vote.consume_secret", side_effect=["token", "", "telegram", "chat", "", ""]),
             patch("vote.load_tokens", return_value=["token"]),
             patch("vote.load_bot_ids", return_value=["111"]),
             patch("vote.load_topgg_cookies", return_value=[]),

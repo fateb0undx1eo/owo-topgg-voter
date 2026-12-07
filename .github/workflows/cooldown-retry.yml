@@ -43,34 +43,41 @@ jobs:
             exit 0
           fi
 
-          artifact="$(gh api "repos/$REPOSITORY/actions/runs/$vote_run_id/artifacts?per_page=100" --jq '[.artifacts[] | select(.name == "next-vote" and .expired == false)] | sort_by(.created_at) | last // empty')"
-          artifact_id="$(jq -r '.id // empty' <<<"$artifact")"
-          if [ -z "$artifact_id" ]; then
-            echo "Latest vote run has no cooldown artifact; disabling scheduler."
+          # Matrix vote runs upload one next-vote-<shard> artifact per shard;
+          # merge them by taking the earliest valid timestamp across shards.
+          artifact_ids="$(gh api "repos/$REPOSITORY/actions/runs/$vote_run_id/artifacts?per_page=100" --jq '[.artifacts[] | select((.name | startswith("next-vote")) and .expired == false) | .id] | map(tostring) | join(" ")')"
+          if [ -z "$artifact_ids" ]; then
+            echo "Latest vote run has no cooldown artifacts; disabling scheduler."
             disable_scheduler
             exit 0
           fi
 
           state_dir="$(mktemp -d)"
           trap 'rm -rf "$state_dir"' EXIT
-          gh api "repos/$REPOSITORY/actions/artifacts/$artifact_id/zip" > "$state_dir/state.zip"
-          unzip -qq "$state_dir/state.zip" -d "$state_dir/unpacked"
-          state_file="$state_dir/unpacked/next-vote.json"
-          if [ ! -f "$state_file" ]; then
-            echo "Cooldown artifact is malformed; disabling scheduler."
-            disable_scheduler
-            exit 0
-          fi
-
-          next_vote_at="$(jq -er 'if (keys == ["next_vote_at"]) and (.next_vote_at | type == "number") and (.next_vote_at | floor == .) then .next_vote_at else error("invalid cooldown state") end' "$state_file")" || {
-            echo "Cooldown state failed validation; disabling scheduler."
-            disable_scheduler
-            exit 0
-          }
           now="$(date +%s)"
           max_future=$((now + 86400 + 600))
-          if [ "$next_vote_at" -lt $((now - 86400)) ] || [ "$next_vote_at" -gt "$max_future" ]; then
-            echo "Cooldown timestamp is outside accepted range; disabling scheduler."
+          next_vote_at=""
+          for artifact_id in $artifact_ids; do
+            shard_dir="$state_dir/$artifact_id"
+            mkdir -p "$shard_dir/unpacked"
+            if ! gh api "repos/$REPOSITORY/actions/artifacts/$artifact_id/zip" > "$shard_dir/state.zip"; then
+              echo "WARN: could not download artifact $artifact_id; skipping shard."
+              continue
+            fi
+            unzip -qq "$shard_dir/state.zip" -d "$shard_dir/unpacked" || continue
+            state_file="$shard_dir/unpacked/next-vote.json"
+            [ -f "$state_file" ] || continue
+            ts="$(jq -er 'if (keys == ["next_vote_at"]) and (.next_vote_at | type == "number") and (.next_vote_at | floor == .) then .next_vote_at else error("invalid cooldown state") end' "$state_file")" || continue
+            if [ "$ts" -lt $((now - 86400)) ] || [ "$ts" -gt "$max_future" ]; then
+              echo "WARN: shard artifact $artifact_id timestamp $ts outside accepted range; skipping."
+              continue
+            fi
+            if [ -z "$next_vote_at" ] || [ "$ts" -lt "$next_vote_at" ]; then
+              next_vote_at="$ts"
+            fi
+          done
+          if [ -z "$next_vote_at" ]; then
+            echo "No valid cooldown state in any shard artifact; disabling scheduler."
             disable_scheduler
             exit 0
           fi

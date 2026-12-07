@@ -24,13 +24,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Counts accounts (never outputs token values) and emits shard indices
+  # for the vote matrix. Each shard job runs on its own VM/IP and slices
+  # its own line(s) out of the TOKENS / TOPGG_COOKIES_JSON secrets.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - name: Plan account shards
+        id: plan
+        env:
+          TOKENS: ${{ secrets.TOKENS }}
+          SHARD_SIZE: ${{ vars.MATRIX_SHARD_SIZE || '1' }}
+        run: |
+          python3 <<'PYEOF'
+          import json, os
+          tokens = [ln for ln in os.environ.get("TOKENS", "").splitlines() if ln.strip()]
+          if not tokens:
+              raise SystemExit("TOKENS secret is empty or missing")
+          size = max(1, int(os.environ.get("SHARD_SIZE") or "1"))
+          shards = list(range((len(tokens) + size - 1) // size))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"shards={json.dumps(shards)}\n")
+          print(f"accounts={len(tokens)} shard_size={size} shards={len(shards)}")
+          PYEOF
+
   vote:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-    outputs:
-      vote_status: ${{ steps.run_vote.outputs.status }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      MATRIX_SHARD_INDEX: ${{ matrix.shard }}
+      MATRIX_SHARD_SIZE: ${{ vars.MATRIX_SHARD_SIZE || '1' }}
 
     steps:
       - name: Checkout
@@ -42,6 +77,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+          # Share pip wheel downloads (incl. opencv) across runs/jobs via
+          # the Actions cache keyed on the lockfile. Parallel shards in a
+          # single run may all miss on first use; later runs reuse wheels.
+          cache: 'pip'
+          cache-dependency-path: requirements.lock
 
       - name: Install dependencies
         run: |
@@ -110,8 +150,29 @@ jobs:
             printf -v "${name}_FILE" '%s' "$path"
             export "${name}_FILE"
           }
-          write_secret TOKENS "$TOKENS"
-          write_secret TOPGG_COOKIES_JSON "$TOPGG_COOKIES_JSON"
+          # Slice this shard's account(s) out of the multi-line secrets.
+          # Cookies lines stay aligned by index ([] = token-only account).
+          export SECRET_DIR="$secret_dir"
+          python3 <<'PYEOF'
+          import os
+          idx = int(os.environ["MATRIX_SHARD_INDEX"])
+          size = max(1, int(os.environ.get("MATRIX_SHARD_SIZE") or "1"))
+          tokens = [ln.strip() for ln in os.environ.get("TOKENS", "").splitlines() if ln.strip()]
+          shard_tokens = tokens[idx * size:(idx + 1) * size]
+          if not shard_tokens:
+              raise SystemExit(f"shard {idx} has no accounts (tokens={len(tokens)}, shard_size={size})")
+          cookies = os.environ.get("TOPGG_COOKIES_JSON", "").splitlines()
+          shard_cookies = cookies[idx * size:(idx + 1) * size] if cookies else []
+          secret_dir = os.environ["SECRET_DIR"]
+          for name, lines in (("TOKENS", shard_tokens), ("TOPGG_COOKIES_JSON", shard_cookies)):
+              path = os.path.join(secret_dir, name)
+              with open(path, "w", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines))
+              os.chmod(path, 0o600)
+          print(f"shard {idx}: {len(shard_tokens)} account(s)")
+          PYEOF
+          export TOKENS_FILE="$secret_dir/TOKENS"
+          export TOPGG_COOKIES_JSON_FILE="$secret_dir/TOPGG_COOKIES_JSON"
           write_secret TG_BOT_TOKEN "$TG_BOT_TOKEN"
           write_secret TG_CHAT_ID "$TG_CHAT_ID"
           write_secret DISCORD_WEBHOOK_URL "$DISCORD_WEBHOOK_URL"
@@ -137,7 +198,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vote-screenshots
+          name: vote-screenshots-${{ matrix.shard }}
           path: screenshots/*.png
           if-no-files-found: ignore
           retention-days: 7
@@ -159,7 +220,7 @@ jobs:
         if: steps.cooldown.outputs.available == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: next-vote
+          name: next-vote-${{ matrix.shard }}
           path: ${{ runner.temp }}/next-vote.json
           if-no-files-found: error
           retention-days: 1
@@ -181,7 +242,7 @@ jobs:
         if: steps.browser-retry.outputs.available == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: browser-startup-retry
+          name: browser-startup-retry-${{ matrix.shard }}
           path: ${{ runner.temp }}/browser-startup-retry.json
           if-no-files-found: error
           retention-days: 1
@@ -202,16 +263,26 @@ jobs:
     needs: vote
     if: always()
     runs-on: ubuntu-latest
-    permissions: {}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - name: Apply vote result
+      - name: Verify every vote shard succeeded
         env:
-          VOTE_STATUS: ${{ needs.vote.outputs.vote_status }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          if [ "${VOTE_STATUS:-fail}" = "ok" ]; then
-            exit 0
+          set -euo pipefail
+          conclusions="$(gh api --paginate "repos/$REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name | startswith("vote (")) | .conclusion]')"
+          echo "vote shard conclusions: $conclusions"
+          count="$(jq 'length' <<<"$conclusions")"
+          bad="$(jq '[.[] | select(. != "success")] | length' <<<"$conclusions")"
+          if [ "$count" -eq 0 ] || [ "$bad" -ne 0 ]; then
+            echo "one or more vote shards failed (shards=$count failures=$bad)"
+            exit 1
           fi
-          exit 1
+          echo "all $count vote shard(s) succeeded"
 
   browser-startup-retry:
     needs: vote
@@ -234,7 +305,7 @@ jobs:
             exit 0
           fi
 
-          artifact="$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select(.name == "browser-startup-retry" and .expired == false)] | first // empty')"
+          artifact="$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select((.name | startswith("browser-startup-retry")) and .expired == false)] | first // empty')"
           artifact_id="$(jq -r '.id // empty' <<<"$artifact")"
           if [ -z "$artifact_id" ]; then
             echo "No browser startup retry marker; no dispatch."
@@ -270,7 +341,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           endpoint="repos/$REPOSITORY/actions/workflows/cooldown-retry.yml"
-          artifact="$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select(.name == "next-vote" and .expired == false)] | first // empty')"
+          artifact="$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select((.name | startswith("next-vote")) and .expired == false)] | first // empty')"
           artifact_id="$(jq -r '.id // empty' <<<"$artifact")"
           if [ -n "$artifact_id" ]; then
             state_dir="$(mktemp -d)"
